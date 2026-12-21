@@ -456,9 +456,54 @@ class Profile(Form):
             self.accept()
 
 
+def save_settings(root, folder, values, progress):
+    with lock(root):
+        store = archive.Archive(root)
+        try:
+            if folder != store.photo_folder:
+                store.prepare_folder(folder, progress)
+            if values["clock"] or store.get("clock"):
+                schedule.configure(values["clock"])
+            store.put_all(
+                dict(
+                    values,
+                    photo_folder=None
+                    if folder == store.default_folder
+                    else str(folder),
+                )
+            )
+        finally:
+            store.db.close()
+
+
 class Settings(Form):
     def __init__(self, window):
         super().__init__(window, "チェックの設定")
+        self.task = None
+        self.folder = self.store.photo_folder
+        self.setMinimumWidth(555)
+        self.lay.addLayout(
+            line(
+                label("写真の保存先", "strong"),
+                None,
+                btn(
+                    "標準に戻す",
+                    lambda: self.select(self.store.default_folder),
+                    "light",
+                ),
+                btn("フォルダを選ぶ", self.choose),
+            )
+        )
+        self.path = QLineEdit()
+        self.path.setReadOnly(True)
+        self.select(self.folder)
+        self.lay.addWidget(self.path)
+        self.status = label(
+            "変更すると、候補とゴミ箱を含む写真をコピーします。元の写真は残ります。",
+            "muted",
+            True,
+        )
+        self.lay.addWidget(self.status)
         self.lay.addWidget(label("対象のオンラインストア", "strong"))
         self.regions = {}
         for region, name in [("JP", "日本版"), ("US", "米国版")]:
@@ -491,6 +536,35 @@ class Settings(Form):
         )
         self.buttons("設定を保存", self.save)
 
+    def select(self, folder):
+        self.folder = folder
+        self.path.setText(str(folder))
+        self.path.setToolTip(str(folder))
+
+    def choose(self):
+        path = QFileDialog.getExistingDirectory(
+            self,
+            "写真の保存先を選択",
+            str(self.folder if self.folder.is_dir() else Path.home()),
+        )
+        if path:
+            self.select(Path(path).resolve())
+
+    def reject(self):
+        if not self.task:
+            super().reject()
+
+    def saved(self):
+        task, self.task = self.task, None
+        task.deleteLater()
+        if task.failure:
+            self.setEnabled(True)
+            self.status.setText(
+                "設定を保存できませんでした。元の保存先は変更していません。"
+            )
+            return error(self, task.failure)
+        self.accept()
+
     def save(self):
         regions = [r for r, b in self.regions.items() if b.isChecked()]
         if not regions:
@@ -498,15 +572,36 @@ class Settings(Form):
         clock = self.time.time().toString("HH:mm") if self.auto.isChecked() else None
         if clock and not self.store.profiles():
             return error(self, "先にモデルを登録してください。")
-        try:
-            if clock or self.store.get("clock"):
-                schedule.configure(clock)
-        except Exception as e:
-            return error(self, e)
-        self.store.put("clock", clock)
-        self.store.put("weekly", self.week.isChecked())
-        self.store.put("regions", regions)
-        self.accept()
+        if self.task:
+            return
+        root, folder = self.store.root, self.folder
+        if folder != self.store.photo_folder:
+            box = QMessageBox(self)
+            box.setWindowTitle("写真の保存先を変更")
+            box.setTextFormat(Qt.TextFormat.PlainText)
+            box.setText(
+                f"写真を次のフォルダにコピーして、今後もここに保存しますか？\n\n{folder}"
+            )
+            box.setInformativeText(
+                "追加候補とゴミ箱の写真もコピーされます。元のファイルは削除されません。"
+                "共有・同期フォルダでは他の人や端末から見える場合があります。"
+            )
+            change = box.addButton("保存先を変更", QMessageBox.ButtonRole.AcceptRole)
+            box.setDefaultButton(
+                box.addButton("キャンセル", QMessageBox.ButtonRole.RejectRole)
+            )
+            box.exec()
+            if box.clickedButton() != change:
+                return
+        values = dict(clock=clock, weekly=self.week.isChecked(), regions=regions)
+        self.setEnabled(False)
+        self.status.setText("設定を保存中…")
+        self.task = Worker(
+            self, lambda progress: save_settings(root, folder, values, progress)
+        )
+        self.task.progress.connect(self.status.setText)
+        self.task.finished.connect(self.saved)
+        self.task.start()
 
 
 class ModelCard(QFrame):
@@ -559,7 +654,7 @@ class Main(QMainWindow):
         self.worker = None
         self.view = "保存写真"
         self.page = 0
-        self.setWindowTitle("PhotoShelf 1.2.0  ·  GU 掲載写真")
+        self.setWindowTitle("PhotoShelf 1.3.0  ·  GU 掲載写真")
         self.resize(1130, 780)
         self.setMinimumSize(920, 640)
         outer = QWidget()
@@ -596,11 +691,10 @@ class Main(QMainWindow):
         sl.addWidget(self.plan)
         self.config = btn("チェックの設定", self.settings, "nav")
         sl.addWidget(self.config)
-        sl.addWidget(
-            btn("保存先を開く", lambda: openfile(store.root / "Photos"), "nav")
-        )
+        self.open_folder = btn("保存先を開く", self.show_folder, "nav")
+        sl.addWidget(self.open_folder)
         sl.addWidget(btn("はじめての使い方", self.tutorial, "nav"))
-        (store.root / "Photos").mkdir(exist_ok=True)
+        store.default_folder.mkdir(exist_ok=True)
         main = QVBoxLayout()
         main.setContentsMargins(28, 26, 28, 20)
         main.setSpacing(15)
@@ -705,6 +799,7 @@ class Main(QMainWindow):
         self.draw()
 
     def reload(self):
+        self.open_folder.setToolTip(str(self.store.photo_folder))
         self.version = self.store.db.execute("PRAGMA data_version").fetchone()[0]
         self.people.blockSignals(True)
         current = self.people.currentData()
@@ -777,6 +872,15 @@ class Main(QMainWindow):
         if form.exec():
             self.people.setCurrentIndex(0)
             self.reload()
+
+    def show_folder(self):
+        folder = self.store.photo_folder
+        if not folder.is_dir():
+            return error(
+                self,
+                f"保存先が見つかりません。ドライブの接続を確認してください。\n{folder}",
+            )
+        openfile(folder)
 
     def settings(self):
         if Settings(self).exec():
@@ -935,7 +1039,13 @@ class Main(QMainWindow):
         for i, r in enumerate(rows[self.page * 12 : self.page * 12 + 12]):
             box, b = panel(margin=10)
             photo = btn("", lambda row=r: self.detail(row), "photo")
-            photo.setIcon(QIcon(picture(self.store.root / r["file"], 185, 244)))
+            photo.setIcon(
+                QIcon(
+                    picture(
+                        archive.photo_path(self.store.photo_folder, r["file"]), 185, 244
+                    )
+                )
+            )
             photo.setIconSize(QSize(185, 244))
             photo.setMinimumHeight(234)
             photo.setMinimumWidth(120)
@@ -988,7 +1098,7 @@ class Main(QMainWindow):
 
     def detail(self, row):
         form = Form(self, row["title"])
-        file = self.store.root / row["file"]
+        file = archive.photo_path(self.store.photo_folder, row["file"])
         image = label("")
         image.setPixmap(
             picture(
@@ -1153,6 +1263,8 @@ def main():
     window.show()
     if "--models" in sys.argv:
         window.go("モデル管理")
+    if "--settings" in sys.argv and not smoke:
+        QTimer.singleShot(0, window.settings)
     if "--tutorial" in sys.argv:
         window.tutorial()
     else:

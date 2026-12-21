@@ -4,6 +4,7 @@ import os
 import re
 import sqlite3
 import sys
+import tempfile
 import threading
 from collections import defaultdict
 from datetime import datetime
@@ -25,6 +26,56 @@ def home():
 
 def now():
     return datetime.now().isoformat(timespec="seconds")
+
+
+def check_folder(folder):
+    if not folder.is_dir():
+        raise ValueError(
+            f"写真の保存先が見つかりません。接続を確認してください。\n{folder}"
+        )
+    try:
+        with tempfile.TemporaryFile(dir=folder):
+            pass
+    except OSError as exc:
+        raise ValueError(
+            f"保存先に書き込めません。権限と空き容量を確認してください。\n{folder}"
+        ) from exc
+
+
+def file_digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def photo_path(folder, relative):
+    # Database paths retain the original Photos/ prefix across folder changes.
+    suffix = Path(relative).relative_to("Photos")
+    if not suffix.parts or ".." in suffix.parts:
+        raise ValueError("写真のファイル名を確認してください。")
+    return folder / suffix
+
+
+def write_photo(folder, target, digest, raw):
+    if not folder.is_dir():
+        raise ValueError("保存先を接続してください。")
+    if target.resolve() != target:
+        raise ValueError(f"保存先にリンクが含まれています。\n{target}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Never replace an unrelated existing file in a user-selected directory.
+    if target.exists():
+        if file_digest(target) != digest:
+            raise ValueError(f"同名の別ファイルがあるため保存できません。\n{target}")
+        return
+    with target.open("xb") as stream:
+        try:
+            stream.write(raw)
+            stream.flush()
+            if file_digest(target) != digest:
+                raise ValueError(f"写真のコピーを検証できませんでした。\n{target}")
+        except Exception:
+            stream.close()
+            target.unlink(missing_ok=True)
+            raise
 
 
 class Archive:
@@ -86,10 +137,47 @@ class Archive:
         return json.loads(row[0]) if row else default
 
     def put(self, k, v):
+        self.put_all({k: v})
+
+    def put_all(self, settings):
         with self.db:
-            self.db.execute(
-                "INSERT OR REPLACE INTO settings VALUES (?,?)", (k, json.dumps(v))
+            self.db.executemany(
+                "INSERT OR REPLACE INTO settings VALUES (?,?)",
+                [(k, json.dumps(v)) for k, v in settings.items()],
             )
+
+    @property
+    def default_folder(self):
+        return (self.root / "Photos").resolve()
+
+    @property
+    def photo_folder(self):
+        path = self.get("photo_folder")
+        return Path(path) if path else self.default_folder
+
+    def prepare_folder(self, folder, progress):
+        source = self.photo_folder
+        if folder == self.default_folder:
+            folder.mkdir(exist_ok=True)
+        if source in folder.parents or folder in source.parents:
+            raise ValueError(
+                "現在の保存先の内側や上位のフォルダは選べません。別のフォルダを選んでください。"
+            )
+        check_folder(folder)
+        files = self.db.execute("SELECT DISTINCT file,digest FROM photos").fetchall()
+        for i, (relative, digest) in enumerate(files, 1):
+            if i == 1 or i % 10 == 0 or i == len(files):
+                progress(f"写真をコピー・確認中　{i} / {len(files)} 枚")
+            dest = photo_path(folder, relative)
+            if dest.exists() and dest.resolve() == dest and file_digest(dest) == digest:
+                continue
+            original = photo_path(source, relative)
+            if original.resolve() != original or not original.is_file():
+                raise ValueError(f"コピー元の写真が見つかりません。\n{original}")
+            raw = original.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != digest:
+                raise ValueError(f"コピー元の写真が変更されています。\n{original}")
+            write_photo(folder, dest, digest, raw)
 
     def profiles(self):
         return {
@@ -130,15 +218,10 @@ class Archive:
         with self.db:
             for mid, kind, d, url, color in rows:
                 path = Path("Photos") / mid / region / kind / (digest + "." + suffix)
-                target = self.root / path
-                if (
-                    not target.exists()
-                    or hashlib.sha256(target.read_bytes()).hexdigest() != digest
-                ):
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    tmp = target.with_suffix(".part")
-                    tmp.write_bytes(raw)
-                    tmp.replace(target)
+                folder = self.photo_folder
+                if folder == self.default_folder:
+                    folder.mkdir(exist_ok=True)
+                write_photo(folder, photo_path(folder, path), digest, raw)
                 args = (
                     mid,
                     region,
@@ -283,6 +366,8 @@ def scan(root, progress=print, event=None, product=None):
             progress(region + "   " + msg)
 
         try:
+            if store.get("photo_folder"):
+                check_folder(store.photo_folder)
             show("商品一覧を確認中")
             keys = [k] if product else gu.keys(net, region)
             if not keys:
