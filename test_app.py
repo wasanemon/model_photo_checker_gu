@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 import archive
+import app
 import catalog
 import schedule
 
@@ -80,13 +81,26 @@ class Tests(unittest.TestCase):
                 ),
             ):
                 for _ in range(2):
-                    result = archive.scan(Path(t), lambda x: None, product=URL)
+                    result = app.checked_scan(Path(t), lambda x: None, product=URL)
                     self.assertIn("完了", result[0])
             self.assertEqual(len(list(Path(t).rglob("*.jpg"))), 1)
             self.assertEqual(
                 store.db.execute("SELECT count(*) FROM photos").fetchone()[0], 1
             )
             store.db.close()
+
+    def test_real_lock_rejects_overlap_and_releases_after_failure(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            with app.lock(root):
+                with self.assertRaisesRegex(RuntimeError, "進行中"):
+                    app.checked_scan(root, print)
+            with patch("archive.scan", side_effect=ValueError("test failure")):
+                with self.assertRaisesRegex(ValueError, "test failure"):
+                    app.checked_scan(root, print)
+            with app.lock(root):
+                self.assertTrue((root / "monitor.lock").exists())
+            self.assertFalse((root / "monitor.lock").exists())
 
     def test_schedule(self):
         self.assertEqual(schedule.command()[-1], "--scheduled")

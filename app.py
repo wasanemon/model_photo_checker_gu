@@ -3,6 +3,8 @@
 import os
 import sys
 import threading
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -150,12 +152,21 @@ def picture(path, w, h):
     return pix
 
 
+@contextmanager
 def lock(root):
     obj = QLockFile(str(root / "monitor.lock"))
     obj.setStaleLockTime(0)
-    if not obj.tryLock():
+    if not obj.tryLock(0):
         raise RuntimeError("別のチェックが進行中です。完了をお待ちください。")
-    return obj
+    try:
+        yield
+    finally:
+        obj.unlock()
+
+
+def checked_scan(root, progress, event=None, product=None):
+    with lock(root):
+        return archive.scan(root, progress, event, product)
 
 
 class Worker(QThread):
@@ -377,7 +388,7 @@ class Main(QMainWindow):
         self.worker = None
         self.view = "保存写真"
         self.page = 0
-        self.setWindowTitle("PhotoShelf  ·  GU 掲載写真")
+        self.setWindowTitle("PhotoShelf 1.0.1  ·  GU 掲載写真")
         self.resize(1130, 780)
         self.setMinimumSize(920, 640)
         outer = QWidget()
@@ -803,11 +814,7 @@ class Main(QMainWindow):
         root = self.store.root
 
         def work(progress):
-            guard = lock(root)
-            try:
-                return archive.scan(root, progress, self.event, product)
-            finally:
-                guard.unlock()
+            return checked_scan(root, progress, self.event, product)
 
         self.worker = Worker(self, work)
         self.worker.progress.connect(self.note.setText)
@@ -836,15 +843,15 @@ class Main(QMainWindow):
 def main():
     if os.name != "nt":
         os.umask(0o077)
-    root = archive.home()
+    smoke = tempfile.TemporaryDirectory() if "--smoke-test" in sys.argv else None
+    root = Path(smoke.name) if smoke else archive.home()
     store = archive.Archive(root)
     if "--scheduled" in sys.argv:
         app = QCoreApplication(sys.argv)
         if not store.get("clock") or not store.profiles():
             return 0
         try:
-            guard = lock(root)
-            results = archive.scan(root, lambda _: None)
+            results = checked_scan(root, lambda _: None)
             return int(any("未完了" in item for item in results))
         except Exception as exc:
             store.log("自動", "未完了", str(exc)[:160])
@@ -870,8 +877,17 @@ def main():
     app.setWindowIcon(QIcon(str(ASSETS / "icon.png")))
     window = Main(store)
     window.show()
-    if "--smoke-test" in sys.argv:
-        QTimer.singleShot(450, app.quit)
+    if smoke:
+        # Use the same check entry point as the buttons and scheduler, offline.
+        store.profile("1", "Test", [])
+        store.put("regions", [])
+        checked_scan(root, lambda _: None)
+        with lock(root):
+            QTimer.singleShot(450, app.quit)
+            result = app.exec()
+        store.db.close()
+        smoke.cleanup()
+        return result
     return app.exec()
 
 
