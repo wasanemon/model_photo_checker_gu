@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QComboBox,
     QScrollArea,
+    QStackedWidget,
     QCheckBox,
     QTimeEdit,
     QMessageBox,
@@ -66,6 +67,12 @@ QFrame#side {background:#142d37;border:0}
 QFrame#side QLabel {color:#f3f9fa}
 QFrame#side QLabel#muted {color:#b2c6cd}
 QFrame#card {background:white;border:1px solid #e1e7eb;border-radius:14px}
+QDialog#guide {background:white}
+QFrame#example {background:#edf5f2;border:0;border-radius:14px}
+QLabel#guideText {font-size:15px;color:#38535c}
+QLabel#guideTitle {font-size:23px;font-weight:700}
+QLabel#sample {background:white;border:1px solid #d6e5df;border-radius:8px;padding:10px 14px;color:#254650}
+QLabel#result {background:#d5eee4;color:#0c5c50;border-radius:8px;padding:9px 14px;font-weight:600}
 QPushButton {background:white;border:1px solid #d6dfe4;border-radius:8px;padding:8px 13px;font-weight:500}
 QPushButton:hover {background:#eef6f4;border-color:#85ada4}
 QPushButton:disabled {color:#91a3ab;background:#e8eef0;border-color:#dfe7e9}
@@ -202,6 +209,132 @@ class Form(QDialog):
         self.lay.addLayout(
             line(None, btn("キャンセル", self.reject), btn(action, fn, "action"))
         )
+
+
+class Tutorial(QDialog):
+    """An offline walkthrough. Only the final action can open the real form."""
+
+    steps = (
+        (
+            "まずはGUの商品URLを用意",
+            "PhotoShelfは、GUの日本版・米国版から着用写真を探して保存します。まずは担当モデルがメイン写真に写っている色を選び、商品ページのURLをコピーしましょう。",
+            "モデルIDが分かる場合は、URLを用意せずに登録できます。",
+        ),
+        (
+            "色とモデルIDを確認",
+            "登録画面にURLを貼り、「IDを調べる」を押します。商品ページと同じ色のIDを選び、「登録する」を押します。",
+            "IDが見つからないときは、別の色や別の商品で試してください。",
+        ),
+        (
+            "登録した商品で試してみる",
+            "「URLで確認」に同じ商品のURLを貼ると、1商品だけ試せます。全商品を検索するときは「今すぐチェック」を押します。",
+            "比較写真は任意です。本人の同意を得た写真を使い、候補は目で確認してください。",
+        ),
+        (
+            "毎日のチェックを設定するには",
+            "最初は手動です。自動で探すには「チェックの設定」で対象ストアと時刻を選び、「毎日チェックする」をオンにして設定を保存します。",
+            "パソコンが起動し、ログインしている時間を選びます。結果は「実行履歴」で確認できます。",
+        ),
+    )
+
+    def __init__(self, window, register):
+        super().__init__(window)
+        self.setObjectName("guide")
+        self.setWindowTitle("PhotoShelf  ·  はじめての使い方")
+        self.setFixedWidth(570)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(30, 22, 30, 26)
+        lay.setSpacing(15)
+        self.count = label("", "tag")
+        self.skip = btn("スキップ", self.reject, "light")
+        lay.addLayout(line(self.count, None, self.skip))
+        self.preview = QStackedWidget()
+        self.preview.setFixedHeight(166)
+        self.preview.setStyleSheet("QStackedWidget {background:white}")
+        lay.addWidget(self.preview)
+        cover, top = panel("example", 4)
+        art = label("")
+        art.setPixmap(picture(ASSETS / "welcome.png", 280, 150))
+        top.addWidget(art, 1, CENTER)
+        self.preview.addWidget(cover)
+
+        lookup, demo = panel("example", 20)
+        demo.addWidget(label("練習用の例  ·  通信や登録は行いません", "tag"))
+        self.try_id = btn("IDを調べる", self.show_example)
+        demo.addLayout(line(label("www.gu-global.com/…", "sample"), self.try_id))
+        self.result = label("上の「IDを調べる」を押してみましょう。", "result")
+        demo.addWidget(self.result)
+        self.preview.addWidget(lookup)
+
+        for heading, items in [
+            (
+                "写真はこのパソコンに保存されます",
+                [
+                    ("保存写真", "モデルIDが一致した写真"),
+                    ("追加候補", "比較写真と顔が似ている写真"),
+                ],
+            ),
+            (
+                "チェックの設定  ·  設定例",
+                [
+                    ("対象ストア", "日本版・米国版"),
+                    ("毎日チェックする", "オン　　午前 9 時"),
+                ],
+            ),
+        ]:
+            example, rows = panel("example", 18)
+            rows.addWidget(label(heading, "tag"))
+            for name, description in items:
+                tag = label(name, "result")
+                tag.setFixedWidth(172)
+                rows.addLayout(line(tag, label(description, "sample")))
+            self.preview.addWidget(example)
+
+        self.title = label("", "guideTitle")
+        self.body = label("", "guideText", True)
+        self.hint = label("", "muted", True)
+        for field in (self.title, self.body, self.hint):
+            lay.addWidget(field)
+        self.body.setMinimumHeight(62)
+        self.hint.setMinimumHeight(38)
+        lay.addStretch()
+        self.register = register
+        self.back = btn("戻る", lambda: self.page(-1))
+        self.next = btn("", self.advance, "action")
+        for button in (self.back, self.try_id, self.skip):
+            button.setAutoDefault(False)
+        self.next.setDefault(True)
+        self.next.setMinimumWidth(124)
+        lay.addLayout(line(self.back, None, self.next))
+        self.page(0)
+
+    def show_example(self):
+        self.result.setText("例　色 07 GRAY　／　モデルID 1234")
+        self.try_id.setDisabled(True)
+        self.next.setFocus()
+
+    def page(self, delta):
+        index = self.preview.currentIndex() + delta
+        self.preview.setCurrentIndex(index)
+        self.count.setText(f"はじめての使い方　　{index + 1} / {len(self.steps)}")
+        title, body, hint = self.steps[index]
+        self.title.setText(title)
+        self.body.setText(body)
+        self.hint.setText(hint)
+        self.back.setVisible(index > 0)
+        last = index == len(self.steps) - 1
+        self.skip.setText("閉じる" if last else "スキップ")
+        self.skip.setVisible(not last or self.register)
+        self.next.setText(
+            ("モデルを登録する" if self.register else "完了") if last else "次へ"
+        )
+        self.next.setFocus()
+
+    def advance(self):
+        if self.preview.currentIndex() == len(self.steps) - 1:
+            self.accept()
+        else:
+            self.page(1)
 
 
 class Profile(Form):
@@ -388,7 +521,7 @@ class Main(QMainWindow):
         self.worker = None
         self.view = "保存写真"
         self.page = 0
-        self.setWindowTitle("PhotoShelf 1.0.1  ·  GU 掲載写真")
+        self.setWindowTitle("PhotoShelf 1.1.0  ·  GU 掲載写真")
         self.resize(1130, 780)
         self.setMinimumSize(920, 640)
         outer = QWidget()
@@ -428,6 +561,7 @@ class Main(QMainWindow):
         sl.addWidget(
             btn("保存先を開く", lambda: openfile(store.root / "Photos"), "nav")
         )
+        sl.addWidget(btn("はじめての使い方", self.tutorial, "nav"))
         (store.root / "Photos").mkdir(exist_ok=True)
         main = QVBoxLayout()
         main.setContentsMargins(28, 26, 28, 20)
@@ -530,6 +664,32 @@ class Main(QMainWindow):
                 else "GU公式オンラインストア  /  写真はこのパソコンに保存されます"
             )
         self.draw()
+
+    def first_launch(self):
+        if self.store.get("tutorial_seen"):
+            return
+        # An upgrade may have photos or history even after a model was removed.
+        if self.store.db.execute(
+            "SELECT EXISTS(SELECT 1 FROM profiles) OR EXISTS(SELECT 1 FROM photos) "
+            "OR EXISTS(SELECT 1 FROM history) OR EXISTS(SELECT 1 FROM settings)"
+        ).fetchone()[0]:
+            self.store.put("tutorial_seen", True)
+            return
+        self.tutorial()
+
+    def tutorial(self):
+        register = not self.store.profiles() and not self.worker
+        guide = Tutorial(self, register)
+
+        def finish(result):
+            guide.deleteLater()
+            if not self.store.get("tutorial_seen"):
+                self.store.put("tutorial_seen", True)
+            if result == QDialog.DialogCode.Accepted and register and not self.worker:
+                self.profile()
+
+        guide.finished.connect(finish)
+        guide.open()
 
     def profile(self, mid=""):
         form = Profile(self, mid)
@@ -848,14 +1008,16 @@ def main():
     store = archive.Archive(root)
     if "--scheduled" in sys.argv:
         app = QCoreApplication(sys.argv)
-        if not store.get("clock") or not store.profiles():
-            return 0
         try:
+            if not store.get("clock") or not store.profiles():
+                return 0
             results = checked_scan(root, lambda _: None)
             return int(any("未完了" in item for item in results))
         except Exception as exc:
             store.log("自動", "未完了", str(exc)[:160])
             return 1
+        finally:
+            store.db.close()
     app = QApplication(sys.argv)
     app.setApplicationName("PhotoShelf")
     app.setStyle("Fusion")
@@ -877,7 +1039,15 @@ def main():
     app.setWindowIcon(QIcon(str(ASSETS / "icon.png")))
     window = Main(store)
     window.show()
+    if "--tutorial" in sys.argv:
+        window.tutorial()
+    else:
+        window.first_launch()
     if smoke:
+        guide = window.findChild(Tutorial)
+        assert guide and guide.isVisible()
+        guide.reject()
+        assert store.get("tutorial_seen")
         # Use the same check entry point as the buttons and scheduler, offline.
         store.profile("1", "Test", [])
         store.put("regions", [])
