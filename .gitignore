@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+build/
+dist/
+*.spec
+.tmp/
+*.onnx
+*.sqlite*
+.env*
+*.log
+.cache/
+
+*.zip
+.ruff_cache/

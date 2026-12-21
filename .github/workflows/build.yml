@@ -1,0 +1,51 @@
+name: Desktop packages
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: windows-2022
+            name: Windows-x64
+          - host: macos-15
+            name: Mac-AppleSilicon
+          - host: macos-15-intel
+            name: Mac-Intel
+    runs-on: ${{ matrix.host }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m pip install --only-binary=:all: -r requirements-build.txt
+      - run: python -m unittest -v
+      - run: python build.py
+      - name: Check startup and package
+        shell: bash
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PACKAGE: PhotoShelf-${{ matrix.name }}.zip
+        run: |
+          set -eu
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python -c "import subprocess; subprocess.run(['dist/PhotoShelf/PhotoShelf.exe','--smoke-test'],check=True,timeout=60)"
+            python -c "import os,shutil; shutil.make_archive(os.environ['PACKAGE'][:-4], 'zip', 'dist','PhotoShelf')"
+          else
+            dist/PhotoShelf.app/Contents/MacOS/PhotoShelf --smoke-test
+            ditto -c -k --keepParent dist/PhotoShelf.app "$PACKAGE"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PhotoShelf-${{ matrix.name }}
+          path: PhotoShelf-*.zip
+          if-no-files-found: error
+          compression-level: 0
