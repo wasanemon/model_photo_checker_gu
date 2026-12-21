@@ -41,7 +41,45 @@ class Archive:
          model TEXT,region TEXT,digest TEXT,kind TEXT,title TEXT,product TEXT,color TEXT,
          url TEXT,page TEXT,file TEXT,created TEXT,decision TEXT DEFAULT '',
          PRIMARY KEY(model,region,digest,product,color));
+        CREATE TABLE IF NOT EXISTS trash(
+         model TEXT,region TEXT,digest TEXT,PRIMARY KEY(model,region,digest));
+        CREATE TEMP VIEW library AS
+         SELECT p.rowid AS seq, p.*, t.digest IS NOT NULL AS trashed,
+                (p.kind='ID' OR p.decision='keep') AS saved
+         FROM photos p LEFT JOIN trash t USING(model,region,digest);
         """)
+
+    def photo_counts(self):
+        counts = {}
+        for row in self.db.execute("""
+            SELECT model, saved, COUNT(*) AS n FROM (
+                SELECT DISTINCT model, region, digest, saved FROM library
+                WHERE NOT trashed AND (saved OR decision!='hide')
+            ) GROUP BY model, saved
+        """):
+            counts.setdefault(row["model"], [0, 0])[0 if row["saved"] else 1] = row["n"]
+        return counts
+
+    def remove_profile(self, mid, include_photos=False):
+        with self.db:
+            if self.db.execute("DELETE FROM profiles WHERE id=?", (mid,)).rowcount != 1:
+                raise ValueError("このモデルはすでに削除されています。")
+            if include_photos:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO trash SELECT model,region,digest FROM photos WHERE model=?",
+                    (mid,),
+                )
+
+    def set_trashed(self, row, trashed):
+        # Use the gallery's identity across duplicate product/color placements.
+        key = row["model"], row["region"], row["digest"]
+        with self.db:
+            if trashed:
+                self.db.execute("INSERT OR IGNORE INTO trash VALUES (?,?,?)", key)
+            else:
+                self.db.execute(
+                    "DELETE FROM trash WHERE model=? AND region=? AND digest=?", key
+                )
 
     def get(self, k, default=None):
         row = self.db.execute("SELECT v FROM settings WHERE k=?", (k,)).fetchone()

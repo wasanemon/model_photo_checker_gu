@@ -1,6 +1,7 @@
 """PhotoShelf desktop entry point."""
 
 import os
+import sqlite3
 import sys
 import threading
 import tempfile
@@ -17,6 +18,7 @@ from PySide6.QtCore import (
     QTimer,
     QSize,
     QCoreApplication,
+    QSignalBlocker,
 )
 from PySide6.QtGui import (
     QIcon,
@@ -66,7 +68,10 @@ QLabel#tag {font-size:11px;font-weight:700;color:#117461}
 QFrame#side {background:#142d37;border:0}
 QFrame#side QLabel {color:#f3f9fa}
 QFrame#side QLabel#muted {color:#b2c6cd}
-QFrame#card {background:white;border:1px solid #e1e7eb;border-radius:14px}
+QFrame#card, QFrame#modelCard {background:white;border:1px solid #e1e7eb;border-radius:14px}
+QFrame#modelCard:hover {background:#f0faf7;border-color:#7eb9ad}
+QPushButton#album {background:#e5f4ef;color:#106956;border:0;font-weight:600}
+QPushButton#album:hover {background:#ccebe1}
 QDialog#guide {background:white}
 QFrame#example {background:#edf5f2;border:0;border-radius:14px}
 QLabel#guideText {font-size:15px;color:#38535c}
@@ -84,6 +89,7 @@ QPushButton#nav:checked {background:#30525b;color:white;font-weight:bold}
 QPushButton#nav:hover {background:#274852}
 QPushButton#light {background:transparent;border:0;color:#106956;padding:5px}
 QPushButton#danger {color:#ad3b35}
+QPushButton#danger:hover {background:#fff3f1;border-color:#d6a5a1}
 QLineEdit,QTimeEdit,QComboBox {background:white;border:1px solid #d4dee1;border-radius:7px;padding:7px 9px;min-height:20px}
 QComboBox QAbstractItemView {background:white;selection-background-color:#117463;selection-color:white}
 QLineEdit:focus,QComboBox:focus {border:1px solid #117463}
@@ -386,7 +392,7 @@ class Profile(Form):
             )
         )
         if mid:
-            self.lay.addWidget(btn("このモデルの監視を解除", self.remove, "danger"))
+            self.lay.addWidget(btn("モデル登録を削除", self.remove, "danger"))
         self.buttons("保存" if mid else "登録する", self.save)
 
     def refs(self):
@@ -446,18 +452,7 @@ class Profile(Form):
         self.accept()
 
     def remove(self):
-        if (
-            QMessageBox.question(
-                self,
-                "監視を解除",
-                "登録名と比較写真の設定を解除します。保存済みの掲載写真と元の比較写真は残ります。",
-            )
-            == QMessageBox.StandardButton.Yes
-        ):
-            with self.store.db:
-                self.store.db.execute(
-                    "DELETE FROM profiles WHERE id=?", (self.mid.text(),)
-                )
+        if self.win.delete_model(self.mid.text(), self):
             self.accept()
 
 
@@ -514,6 +509,49 @@ class Settings(Form):
         self.accept()
 
 
+class ModelCard(QFrame):
+    def __init__(self, window, mid, name, paths, counts):
+        super().__init__()
+        self.setObjectName("modelCard")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("クリックして保存写真を見る")
+        self.album = btn(
+            f"保存写真  {counts[0]} 枚  ›", lambda: window.album(mid), "album"
+        )
+        self.album.setAccessibleName(f"{name} の保存写真 {counts[0]} 枚")
+        candidates = btn(
+            f"追加候補  {counts[1]} 枚", lambda: window.album(mid, "追加候補"), "light"
+        )
+        edit = btn("編集", lambda: window.profile(mid))
+        remove = btn("削除", lambda: window.delete_model(mid), "danger")
+        edit.setDisabled(bool(window.worker))
+        remove.setDisabled(bool(window.worker))
+        remove.setAccessibleName(f"{name} のモデル登録を削除")
+        remove.setToolTip("モデル登録を削除")
+        info = QVBoxLayout()
+        info.setSpacing(6)
+        info.addWidget(label(name, "strong", True))
+        mode = f"比較写真 {len(paths)}枚" if paths else "IDのみ"
+        info.addWidget(label(f"GU ID  {mid}    /    {mode}", "muted"))
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(18, 17, 16, 17)
+        layout.addLayout(info, 1)
+        layout.addLayout(line(self.album, candidates, edit, remove))
+
+    def mousePressEvent(self, event):
+        self.pressed = event.button() == Qt.MouseButton.LeftButton
+        event.accept()
+
+    def mouseReleaseEvent(self, event):
+        if (
+            getattr(self, "pressed", False)
+            and event.button() == Qt.MouseButton.LeftButton
+            and self.rect().contains(event.position().toPoint())
+        ):
+            self.album.click()
+        self.pressed = False
+
+
 class Main(QMainWindow):
     def __init__(self, store):
         super().__init__()
@@ -521,7 +559,7 @@ class Main(QMainWindow):
         self.worker = None
         self.view = "保存写真"
         self.page = 0
-        self.setWindowTitle("PhotoShelf 1.1.0  ·  GU 掲載写真")
+        self.setWindowTitle("PhotoShelf 1.2.0  ·  GU 掲載写真")
         self.resize(1130, 780)
         self.setMinimumSize(920, 640)
         outer = QWidget()
@@ -548,7 +586,7 @@ class Main(QMainWindow):
         sl.addSpacing(25)
         sl.addWidget(label(" ライブラリ", "muted"))
         self.nav = {}
-        for title in ["保存写真", "追加候補", "モデル管理", "実行履歴"]:
+        for title in ["保存写真", "追加候補", "モデル管理", "実行履歴", "ゴミ箱"]:
             button = btn(title, lambda v=title: self.go(v), "nav")
             button.setCheckable(True)
             sl.addWidget(button)
@@ -618,6 +656,49 @@ class Main(QMainWindow):
     def go(self, v):
         self.view = v
         self.filter()
+
+    def album(self, mid, view="保存写真"):
+        with (
+            QSignalBlocker(self.people),
+            QSignalBlocker(self.region),
+            QSignalBlocker(self.text),
+            QSignalBlocker(self.rejected),
+        ):
+            self.people.setCurrentIndex(self.people.findData(mid))
+            self.region.setCurrentIndex(0)
+            self.text.clear()
+            self.rejected.setChecked(False)
+        self.go(view)
+        self.scroller.verticalScrollBar().setValue(0)
+
+    def delete_model(self, mid, parent=None):
+        name = self.store.profiles().get(mid, (mid, []))[0]
+        box = QMessageBox(parent or self)
+        box.setWindowTitle("モデル登録を削除")
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(f"「{name}」（GU ID {mid}）の登録を削除しますか？")
+        box.setInformativeText(
+            "このモデルのチェックを停止し、登録名と比較写真の設定を削除します。"
+            "比較写真の元ファイルは残ります。\n\n"
+            "下の項目を選ばなければ、掲載写真はモデルIDで引き続き閲覧できます。"
+        )
+        include = QCheckBox("保存写真と追加候補もゴミ箱に移す（除外済みを含む）")
+        box.setCheckBox(include)
+        remove = box.addButton("登録を削除", QMessageBox.ButtonRole.DestructiveRole)
+        cancel = box.addButton("キャンセル", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel)
+        box.exec()
+        if box.clickedButton() != remove:
+            return False
+        try:
+            with lock(self.store.root):
+                self.store.remove_profile(mid, include.isChecked())
+        except (RuntimeError, ValueError, OSError, sqlite3.Error) as exc:
+            error(parent or self, exc)
+            return False
+        self.people.setCurrentIndex(0)
+        self.reload()
+        return True
 
     def filter(self):
         self.page = 0
@@ -742,27 +823,20 @@ class Main(QMainWindow):
             lay.addStretch()
             return
         if self.view == "モデル管理":
+            counts = self.store.photo_counts()
             for mid, (name, paths) in profiles.items():
-                box, b = panel()
-                edit = btn("編集", lambda m=mid: self.profile(m))
-                edit.setDisabled(bool(self.worker))
-                b.addLayout(line(label(name, "strong", True), None, edit))
-                b.addWidget(
-                    label(
-                        "GU ID  "
-                        + mid
-                        + "     /     "
-                        + (f"比較写真 {len(paths)}枚" if paths else "IDのみ"),
-                        "muted",
-                    )
+                lay.addWidget(
+                    ModelCard(self, mid, name, paths, counts.get(mid, (0, 0)))
                 )
-                lay.addWidget(box)
             if profiles:
                 lay.addStretch()
                 return
-        if (
-            not profiles
-            and not self.store.db.execute("SELECT 1 FROM photos LIMIT 1").fetchone()
+        if not profiles and (
+            self.view == "モデル管理"
+            or (
+                self.view != "ゴミ箱"
+                and not self.store.db.execute("SELECT 1 FROM photos LIMIT 1").fetchone()
+            )
         ):
             box, b = panel(margin=25)
             b.addStretch()
@@ -790,11 +864,13 @@ class Main(QMainWindow):
             return
         self.filters.show()
         candidates = self.view == "追加候補"
+        trash = self.view == "ゴミ箱"
         self.rejected.setVisible(candidates)
         rows = []
         seen = set()
         for r in self.store.db.execute(
-            "SELECT * FROM photos ORDER BY created DESC, rowid DESC"
+            "SELECT * FROM library WHERE trashed=? ORDER BY created DESC, seq DESC",
+            (trash,),
         ):
             if self.people.currentData() and self.people.currentData() != r["model"]:
                 continue
@@ -808,20 +884,28 @@ class Main(QMainWindow):
                 not in (r["title"] + r["product"]).casefold()
             ):
                 continue
-            if candidates:
+            if not trash:
+                if bool(r["saved"]) == candidates:
+                    continue
                 if (
-                    r["kind"] == "ID"
-                    or r["decision"] == "keep"
-                    or (r["decision"] == "hide" and not self.rejected.isChecked())
+                    candidates
+                    and r["decision"] == "hide"
+                    and not self.rejected.isChecked()
                 ):
                     continue
-            elif r["kind"] != "ID" and r["decision"] != "keep":
-                continue
             key = r["model"], r["region"], r["digest"]
             if key not in seen:
                 rows.append(r)
                 seen.add(key)
         self.total.setText(f"{len(rows)} 枚")
+        if trash:
+            lay.addWidget(
+                label(
+                    "写真を開くと元の一覧に戻せます。ファイルはパソコンに残ります。",
+                    "muted",
+                    True,
+                )
+            )
         if candidates:
             lay.addWidget(
                 label(
@@ -833,7 +917,7 @@ class Main(QMainWindow):
         if not rows:
             lay.addStretch()
             lay.addWidget(label("該当する写真はありません", "strong"), 0, CENTER)
-            if not candidates:
+            if not candidates and not trash:
                 lay.addWidget(
                     label(
                         "「URLで確認」で1商品、「今すぐチェック」で全商品を確認します。",
@@ -930,7 +1014,35 @@ class Main(QMainWindow):
                 btn("フォルダ", lambda: openfile(file.parent)),
             )
         )
-        if row["kind"] != "ID":
+
+        def change_trash():
+            if (
+                not row["trashed"]
+                and QMessageBox.question(
+                    form,
+                    "写真を削除",
+                    f"この写真をゴミ箱に移しますか？\nGU ID {row['model']} ・ {row['region']} の同じ写真だけが対象です。あとで元に戻せます。",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Cancel,
+                )
+                != QMessageBox.StandardButton.Yes
+            ):
+                return
+            try:
+                with lock(self.store.root):
+                    self.store.set_trashed(row, not row["trashed"])
+            except (RuntimeError, OSError, sqlite3.Error) as exc:
+                return error(form, exc)
+            form.accept()
+            self.draw()
+
+        if row["trashed"]:
+            trash_button = btn("元に戻す", change_trash, "action")
+        else:
+            trash_button = btn("写真を削除", change_trash, "danger")
+        trash_button.setDisabled(bool(self.worker))
+        form.lay.addWidget(trash_button)
+        if row["kind"] != "ID" and not row["trashed"]:
 
             def decide(value):
                 with self.store.db:
@@ -1039,6 +1151,8 @@ def main():
     app.setWindowIcon(QIcon(str(ASSETS / "icon.png")))
     window = Main(store)
     window.show()
+    if "--models" in sys.argv:
+        window.go("モデル管理")
     if "--tutorial" in sys.argv:
         window.tutorial()
     else:
